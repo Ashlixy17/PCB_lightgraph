@@ -4,6 +4,8 @@
 #include <QImage>
 #include <QVector>
 #include <QColor>
+#include <QList>
+#include <QMap>
 
 /**
  * @brief 边缘锐化和增强处理
@@ -44,6 +46,12 @@ public:
     // Public wrapper: 生成二值边缘掩码（255 表示边缘）供外部覆盖层使用
     QImage buildEdgeMaskForImage(const QImage& srcImage, OperationMode mode, int edgeThreshMin, int edgeThreshMax, bool enablePreFilter = true, int gaussianKernelSize = 5, double gaussianSigma = 1.1);
 
+    // 每个像素使用所属区域的阈值。区域 0 对应全局，未配置的归属不产生边缘。
+    QImage buildRegionalEdgeMask(
+        const QImage& srcImage, OperationMode mode, const QVector<quint32>& owners,
+        const QMap<quint32, QPair<int, int>>& thresholds,
+        bool enablePreFilter = true, int gaussianKernelSize = 5, double gaussianSigma = 1.1);
+
     QImage processEdgeOperation(
         const QImage& srcImage,
         OperationMode mode,
@@ -62,17 +70,12 @@ public:
 
 private:
     /**
-     * @brief 计算像素点的边缘强度（使用拉普拉斯卷积核）
-     */
-    int calculateEdgeStrength(const QImage& img, int x, int y);
-
-    /**
      * @brief 根据周围像素确定边缘颜色
      */
     QColor determineEdgeColor(const QImage& srcImage, int x, int y, int autoInvertRange);
 
     // ----- 缓存用于用空间换时间 -----
-    quint64 m_cachedImageKey = 0;
+    qint64 m_cachedImageKey = 0;
     int m_cachedW = 0;
     int m_cachedH = 0;
     QVector<int> m_gray;            // 灰度缓存，每像素一个 [0..255]
@@ -82,11 +85,16 @@ private:
     QVector<uchar> m_sobelDirection;// 量化方向: 0/45/90/135
     QVector<int> m_cannyNms;        // 非极大值抑制后的梯度
     bool m_cannyCacheReady = false;
+    struct CannyMask {
+        QPair<int, int> thresholds;
+        QImage image;
+    };
+    QList<CannyMask> m_cannyMasks;
 
     // 预处理工作图缓存：源图与预滤波参数不变时复用同一张工作图，
     // 使 m_cachedImageKey 稳定，避免拖动边缘滑块时每帧重复高斯滤波并重建派生缓存。
     QImage m_workImage;
-    quint64 m_cachedWorkSourceKey = 0;
+    qint64 m_cachedWorkSourceKey = 0;
     int m_cachedWorkW = 0;
     int m_cachedWorkH = 0;
     bool m_cachedWorkPrefilterEnabled = true;

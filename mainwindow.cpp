@@ -49,7 +49,6 @@
 #include <QColorDialog>
 #include <cmath>
 #include <QDebug>
-#include <QSet>
 #include <QUuid>
 
 namespace {
@@ -117,6 +116,16 @@ static QString psSingleQuoted(const QString& value) {
     QString escaped = value;
     escaped.replace("'", "''");
     return QString("'%1'").arg(escaped);
+}
+
+static bool runArchiveCommand(const QString& command) {
+    // Windows PowerShell 必须使用自身的压缩模块，避免加载继承环境中的 PowerShell 7 版本。
+    const QString script = QStringLiteral("$ErrorActionPreference='Stop'; "
+        "Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Archive/Microsoft.PowerShell.Archive.psd1'); ")
+        + command;
+    QProcess process;
+    process.start("powershell", {"-NoProfile", "-NonInteractive", "-Command", script});
+    return process.waitForFinished(60000) && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
 }
 
 static qint64 fileStampMs(const QFileInfo& fi) {
@@ -896,17 +905,11 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
     bool useMetalEdge = (check_useMetalEdge && check_useMetalEdge->isChecked());
     QColor metalEdgeColor = m_imageProcessor.getMetalRenderColor(finishType);
 
-    // 应用边缘操作（边缘增强 / 描边Canny）——
-    // 若使用金属勾线（useMetalEdge == true），不要在源图上直接绘制（以免被后续的像素分类覆盖），
-    // 改为在生成的合成图像上再绘制。否则保持原有行为（在源图上绘制，影响各层）。
+    // 边缘基于当前阶段的输入计算，再覆盖到已分类的图层上。
     EdgeSharpener::OperationMode edgeMode =
         (radio_edgeStroke && radio_edgeStroke->isChecked())
             ? EdgeSharpener::OperationMode::StrokeCanny
             : EdgeSharpener::OperationMode::EdgeEnhance;
-
-    // 当不使用金属勾线时，不应把边缘直接绘制回本阶段输入图，
-    // 否则会被 ImageProcessor 的像素分类放大/改变导致线变粗或误判。
-    // edgeMask 基于当前阶段输入生成，用于在分类后覆盖为丝印。
 
     int goldThresh = s_gold->value();
     int silkThresh = s_silk->value();
@@ -927,7 +930,7 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
     regionContext.parameters.insert(0, globals);
     if (regional) {
         regionContext.owners = m_regions.owners(renderOrigin.size());
-        regionContext.revision = m_regions.revision;
+        regionContext.revision = m_regions.maskRevision;
         for (const Regions::Region& region : m_regions.items)
             regionContext.parameters.insert(region.id, Regions::effective(globals, region));
     }
@@ -958,70 +961,48 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
     );
 
     if (check_edgeEnable && check_edgeEnable->isChecked()) {
-        QMap<QPair<int, int>, QSet<quint32>> groups;
-        for (auto it = regionContext.parameters.constBegin(); it != regionContext.parameters.constEnd(); ++it)
-            groups[qMakePair(it.value()[Regions::EdgeMin], it.value()[Regions::EdgeMax])].insert(it.key());
-        // 完整图像上下文计算边缘，仅限制写入归属，避免区域边界产生假轮廓。
-        for (auto group = groups.constBegin(); group != groups.constEnd(); ++group) {
-            const QImage edgeMask = m_edgeSharpener.buildEdgeMaskForImage(renderOrigin, edgeMode,
-                group.key().first, group.key().second, m_edgePrefilterEnabled, m_edgePrefilterKernelSize, m_edgePrefilterSigma);
-            auto belongs = [&](int x, int y) {
-                return !regional || group.value().contains(regionContext.owners[y * renderOrigin.width() + x]);
-            };
-            int w = qMin(edgeMask.width(), imgCopper.width());
-            int h = qMin(edgeMask.height(), imgCopper.height());
-            const QColor silkColor = m_imageProcessor.getSilkColor(maskColorName);
+        QImage edgeMask;
+        if (regional) {
+            QMap<quint32, QPair<int, int>> thresholds;
+            for (auto it = regionContext.parameters.constBegin(); it != regionContext.parameters.constEnd(); ++it)
+                thresholds.insert(it.key(), qMakePair(it.value()[Regions::EdgeMin], it.value()[Regions::EdgeMax]));
+            edgeMask = m_edgeSharpener.buildRegionalEdgeMask(renderOrigin, edgeMode, regionContext.owners, thresholds,
+                m_edgePrefilterEnabled, m_edgePrefilterKernelSize, m_edgePrefilterSigma);
+        } else {
+            edgeMask = m_edgeSharpener.buildEdgeMaskForImage(renderOrigin, edgeMode,
+                globals[Regions::EdgeMin], globals[Regions::EdgeMax],
+                m_edgePrefilterEnabled, m_edgePrefilterKernelSize, m_edgePrefilterSigma);
+        }
 
-            if (useMetalEdge) {
-                // 将边缘反映或作为预览遮罩颜色覆盖（若未选择裸露铜则用浅色阻焊预览）
-                QRgb metalRgb = metalEdgeColor.rgb();
-                QColor maskColor = m_imageProcessor.getSolderMaskColor(maskColorName);
-                QRgb previewMaskLight = maskColor.lighter(135).rgb();
-                auto blendRgb = [](QRgb base, QRgb top, int topWeight255) -> QRgb {
-                    int baseWeight255 = 255 - topWeight255;
-                    return qRgb(
-                        (qRed(base) * baseWeight255 + qRed(top) * topWeight255) / 255,
-                        (qGreen(base) * baseWeight255 + qGreen(top) * topWeight255) / 255,
-                        (qBlue(base) * baseWeight255 + qBlue(top) * topWeight255) / 255);
-                };
-                for (int y = 0; y < h; ++y) {
-                    const uchar* em = (const uchar*)edgeMask.constScanLine(y);
-                    QRgb *lineCopper = (QRgb*)imgCopper.scanLine(y);
-                    QRgb *lineMask = (QRgb*)imgMask.scanLine(y);
-                    QRgb *lineSilk = (QRgb*)imgSilk.scanLine(y);
-                    QRgb *lineComp = (QRgb*)imgComp.scanLine(y);
-                    for (int x = 0; x < w; ++x) {
-                        if (em[x] > 0 && belongs(x, y)) {
-                            // 金属勾线始终要反映到铜层
-                            lineCopper[x] = 0xFFFFFFFF;
-
-                            // 仅在“裸露金属勾线”被选中时改变阻焊/丝印
-                            if (check_exposeMetalEdge && check_exposeMetalEdge->isChecked()) {
-                                lineSilk[x] = 0xFF000000; // 移除该位置的丝印
-                                lineMask[x] = 0xFFFFFFFF; // 阻焊开窗以露出铜
-                                // 露铜预览使用金属颜色
-                                lineComp[x] = metalRgb;
-                            } else {
-                                // 未露铜：沿用“敷铜层较深”相同的浅色阻焊混合方式
-                                lineComp[x] = blendRgb(lineComp[x], previewMaskLight, 170);
-                            }
-                        }
-                    }
-                }
-            } else {
-                // 将边缘作为丝印覆盖到 imgSilk 和 imgComp（避免被判为金属）
-                int w2 = qMin(edgeMask.width(), imgSilk.width());
-                int h2 = qMin(edgeMask.height(), imgSilk.height());
-                for (int y = 0; y < h2; ++y) {
-                    const uchar* em = (const uchar*)edgeMask.constScanLine(y);
-                    QRgb *lineSilk = (QRgb*)imgSilk.scanLine(y);
-                    QRgb *lineComp = (QRgb*)imgComp.scanLine(y);
-                    for (int x = 0; x < w2; ++x) {
-                        if (em[x] > 0 && belongs(x, y)) {
-                            lineSilk[x] = 0xFFFFFFFF;
-                            lineComp[x] = silkColor.rgb();
-                        }
-                    }
+        const bool exposeMetalEdge = useMetalEdge && check_exposeMetalEdge && check_exposeMetalEdge->isChecked();
+        const QRgb silkRgb = m_imageProcessor.getSilkColor(maskColorName).rgb();
+        const QRgb metalRgb = metalEdgeColor.rgb();
+        const QRgb lightMask = m_imageProcessor.getSolderMaskColor(maskColorName).lighter(135).rgb();
+        const int width = qMin(edgeMask.width(), imgCopper.width());
+        const int height = qMin(edgeMask.height(), imgCopper.height());
+        for (int y = 0; y < height; ++y) {
+            const uchar* edge = edgeMask.constScanLine(y);
+            QRgb* copper = useMetalEdge ? reinterpret_cast<QRgb*>(imgCopper.scanLine(y)) : nullptr;
+            QRgb* mask = exposeMetalEdge ? reinterpret_cast<QRgb*>(imgMask.scanLine(y)) : nullptr;
+            QRgb* silk = (!useMetalEdge || exposeMetalEdge) ? reinterpret_cast<QRgb*>(imgSilk.scanLine(y)) : nullptr;
+            QRgb* composite = reinterpret_cast<QRgb*>(imgComp.scanLine(y));
+            for (int x = 0; x < width; ++x) {
+                if (!edge[x]) continue;
+                if (useMetalEdge) copper[x] = 0xFFFFFFFF;
+                if (exposeMetalEdge) {
+                    mask[x] = 0xFFFFFFFF;
+                    silk[x] = 0xFF000000;
+                    composite[x] = metalRgb;
+                } else if (useMetalEdge) {
+                    // 与敷铜预览使用相同的浅色阻焊混合权重。
+                    const QRgb base = composite[x];
+                    composite[x] = qRgb(
+                        (qRed(base) * 85 + qRed(lightMask) * 170) / 255,
+                        (qGreen(base) * 85 + qGreen(lightMask) * 170) / 255,
+                        (qBlue(base) * 85 + qBlue(lightMask) * 170) / 255);
+                } else {
+                    silk[x] = 0xFFFFFFFF;
+                    composite[x] = silkRgb;
                 }
             }
         }
@@ -1031,13 +1012,6 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
     QMap<QString, QImage> renderedLayers;
     m_layerGenerator.generateLayers(imgCopper, imgMask, imgSilk, imgBottom, renderedLayers);
 
-    /*
-    // 更新 UI 显示
-    auto setScaled = [this](QLabel* label, const QImage& img) {
-        if (img.isNull() || label->size().isEmpty()) return;
-        label->setPixmap(QPixmap::fromImage(img).scaled(label->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
-    };
-    */
     // 叠加灯光与范围（如果启用），并在渲染时尊重敷铜与底层透光遮挡规则
     if (showOverlay) {
         m_ledLayoutEngine.renderCompositeWithLEDs(
@@ -1054,10 +1028,10 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
     m_previewComposite = imgComp;
     m_previewLayers = renderedLayers;
     updateCompositePreview(m_previewComposite);
-    updateLayerPreview(l_copper, m_previewLayers["Top_Copper"], m_layerPreviewStates[l_copper]);
-    updateLayerPreview(l_mask, m_previewLayers["Top_Mask"], m_layerPreviewStates[l_mask]);
-    updateLayerPreview(l_silk, m_previewLayers["Top_Silk"], m_layerPreviewStates[l_silk]);
-    updateLayerPreview(l_bottom, m_previewLayers["Bottom_Mask"], m_layerPreviewStates[l_bottom]);
+    updatePreview(l_copper, m_previewLayers["Top_Copper"], m_layerPreviewStates[l_copper]);
+    updatePreview(l_mask, m_previewLayers["Top_Mask"], m_layerPreviewStates[l_mask]);
+    updatePreview(l_silk, m_previewLayers["Top_Silk"], m_layerPreviewStates[l_silk]);
+    updatePreview(l_bottom, m_previewLayers["Bottom_Mask"], m_layerPreviewStates[l_bottom]);
 
     if (authoritative && renderOrigin.size() == m_origin.size()) {
         // 只在完整阶段更新导出层和参数文件，避免保存到过渡帧或频繁写磁盘。
@@ -1081,7 +1055,7 @@ void MainWindow::clampPreviewPan(QLabel* label, const QImage& img, PreviewState&
     state.pan.setY(qBound(-maxPanY, state.pan.y(), maxPanY));
 }
 
-void MainWindow::updateLayerPreview(QLabel* label, const QImage& img, PreviewState& state) {
+void MainWindow::updatePreview(QLabel* label, const QImage& img, PreviewState& state) {
     if (!label || img.isNull() || label->size().isEmpty()) return;
 
     clampPreviewPan(label, img, state);
@@ -1101,46 +1075,16 @@ void MainWindow::updateLayerPreview(QLabel* label, const QImage& img, PreviewSta
 }
 
 // 恢复：主预览的 clamp 与 渲染、以及 mapLabelToImage 与若干对话框/操作实现
-void MainWindow::clampPreviewPan() {
-    if (m_previewComposite.isNull() || !l_composite || l_composite->size().isEmpty()) {
-        m_previewPan = QPointF(0, 0);
-        return;
-    }
-
-    const QSize labelSize = l_composite->size();
-    const QSize imgSize = m_previewComposite.size();
-    const QRectF r = calcPreviewRect(labelSize, imgSize, m_previewZoom, QPointF(0, 0));
-
-    const double maxPanX = qMax(0.0, (r.width() - labelSize.width()) * 0.5);
-    const double maxPanY = qMax(0.0, (r.height() - labelSize.height()) * 0.5);
-    m_previewPan.setX(qBound(-maxPanX, m_previewPan.x(), maxPanX));
-    m_previewPan.setY(qBound(-maxPanY, m_previewPan.y(), maxPanY));
-}
-
 void MainWindow::updateCompositePreview(const QImage& img) {
-    if (!l_composite || img.isNull() || l_composite->size().isEmpty()) return;
-
-    clampPreviewPan();
-    const QSize labelSize = l_composite->size();
-    const QRectF targetRect = calcPreviewRect(labelSize, img.size(), m_previewZoom, m_previewPan);
-
-    QPixmap canvas(labelSize);
-    canvas.fill(QColor(26, 26, 26));
-
-    QPainter painter(&canvas);
-    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    painter.drawImage(targetRect, img);
-    paintRegionOverlay(painter, targetRect);
-    painter.end();
-
-    l_composite->setPixmap(canvas);
+    updatePreview(l_composite, img, m_compositePreviewState);
 }
 
 bool MainWindow::mapLabelToImage(const QPoint& labelPos, QPoint& imgPos) const {
     if (m_previewComposite.isNull() || processedOrigin.isNull()
         || !l_composite || l_composite->size().isEmpty()) return false;
 
-    const QRectF drawRect = calcPreviewRect(l_composite->size(), m_previewComposite.size(), m_previewZoom, m_previewPan);
+    const QRectF drawRect = calcPreviewRect(l_composite->size(), m_previewComposite.size(),
+        m_compositePreviewState.zoom, m_compositePreviewState.pan);
     if (!drawRect.contains(QPointF(labelPos))) return false;
 
     const double nx = (labelPos.x() - drawRect.left()) / drawRect.width();
@@ -1278,7 +1222,7 @@ void MainWindow::openDouglasPeuckerDialog() {
     }
 }
 
-bool MainWindow::handleLayerPreviewEvent(QLabel* label, QEvent* event, const QImage& img, PreviewState& state) {
+bool MainWindow::handlePreviewEvent(QLabel* label, QEvent* event, const QImage& img, PreviewState& state) {
     if (!label || img.isNull()) return false;
 
     if (event->type() == QEvent::Wheel) {
@@ -1308,8 +1252,7 @@ bool MainWindow::handleLayerPreviewEvent(QLabel* label, QEvent* event, const QIm
             state.pan += QPointF(cursorPos.x() - mapped.x(), cursorPos.y() - mapped.y());
         }
 
-        clampPreviewPan(label, img, state);
-        updateLayerPreview(label, img, state);
+        updatePreview(label, img, state);
         return true;
     }
 
@@ -1328,8 +1271,7 @@ bool MainWindow::handleLayerPreviewEvent(QLabel* label, QEvent* event, const QIm
         const QPoint delta = me->pos() - state.lastPanPos;
         state.lastPanPos = me->pos();
         state.pan += QPointF(delta.x(), delta.y());
-        clampPreviewPan(label, img, state);
-        updateLayerPreview(label, img, state);
+        updatePreview(label, img, state);
         return true;
     }
 
@@ -1380,87 +1322,27 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
         }
     }
     if (obj == l_composite && !processedOrigin.isNull()) {
-        if (event->type() == QEvent::Wheel) {
-            QWheelEvent *we = static_cast<QWheelEvent*>(event);
-            const int delta = we->angleDelta().y();
-            if (delta == 0 || m_previewComposite.isNull()) return true;
-
-            const double factor = std::pow(1.12, delta / 120.0);
-            const double oldZoom = m_previewZoom;
-            const double newZoom = qBound(0.2, oldZoom * factor, 8.0);
-            if (std::abs(newZoom - oldZoom) < 1e-6) return true;
-
-            // 主预览与图层预览采用相同的 Qt 5/Qt 6 鼠标坐标兼容逻辑。
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-            const QPoint cursorPos = we->position().toPoint();
-#else
-            const QPoint cursorPos = we->pos();
-#endif
-            const QRectF oldRect = calcPreviewRect(l_composite->size(), m_previewComposite.size(), oldZoom, m_previewPan);
-
-            m_previewZoom = newZoom;
-
-            if (oldRect.contains(QPointF(cursorPos))) {
-                const double u = (cursorPos.x() - oldRect.left()) / oldRect.width();
-                const double v = (cursorPos.y() - oldRect.top()) / oldRect.height();
-                const QRectF newRect = calcPreviewRect(l_composite->size(), m_previewComposite.size(), m_previewZoom, m_previewPan);
-                const QPointF mapped(newRect.left() + u * newRect.width(), newRect.top() + v * newRect.height());
-                m_previewPan += QPointF(cursorPos.x() - mapped.x(), cursorPos.y() - mapped.y());
-            }
-
-            clampPreviewPan();
-            updateCompositePreview(m_previewComposite);
-            return true;
-        }
-
+        if (handlePreviewEvent(l_composite, event, m_previewComposite, m_compositePreviewState)) return true;
+        if (event->type() == QEvent::Wheel) return true;
         if (event->type() == QEvent::MouseButtonPress) {
-            QMouseEvent *me = static_cast<QMouseEvent*>(event);
+            QMouseEvent* mouse = static_cast<QMouseEvent*>(event);
+            QPoint imagePos;
+            if (mouse->button() == Qt::LeftButton && mapLabelToImage(mouse->pos(), imagePos)) {
+                if (!m_isPlacing) {
+                    m_pendingStart = imagePos;
+                    m_isPlacing = true;
+                } else {
+                    LEDStrip strip;
+                    strip.start = m_pendingStart;
+                    strip.end = imagePos;
+                    strip.radius = s_ledRad->value();
+                    strip.color = processedOrigin.pixelColor(imagePos.x(), imagePos.y());
+                    if (strip.color.value() < 50) strip.color = Qt::white;
 
-            if (me->button() == Qt::MiddleButton || me->button() == Qt::RightButton) {
-                m_isPanningPreview = true;
-                m_lastPanPos = me->pos();
-                l_composite->setCursor(Qt::ClosedHandCursor);
-                return true;
-            }
-
-            if (me->button() == Qt::LeftButton) {
-                QPoint imgPos;
-                if (mapLabelToImage(me->pos(), imgPos)) {
-                    if (!m_isPlacing) {
-                        m_pendingStart = imgPos;
-                        m_isPlacing = true;
-                    } else {
-                        LEDStrip s;
-                        s.start = m_pendingStart;
-                        s.end = imgPos;
-                        s.radius = s_ledRad->value();
-                        s.color = processedOrigin.pixelColor(imgPos.x(), imgPos.y());
-                        if (s.color.value() < 50) s.color = Qt::white;
-
-                        m_ledStrips.append(s);
-                        m_isPlacing = false;
-                        updateProcess();
-                    }
+                    m_ledStrips.append(strip);
+                    m_isPlacing = false;
+                    updateProcess();
                 }
-                return true;
-            }
-        }
-
-        if (event->type() == QEvent::MouseMove && m_isPanningPreview) {
-            QMouseEvent *me = static_cast<QMouseEvent*>(event);
-            const QPoint delta = me->pos() - m_lastPanPos;
-            m_lastPanPos = me->pos();
-            m_previewPan += QPointF(delta.x(), delta.y());
-            clampPreviewPan();
-            updateCompositePreview(m_previewComposite);
-            return true;
-        }
-
-        if (event->type() == QEvent::MouseButtonRelease) {
-            QMouseEvent *me = static_cast<QMouseEvent*>(event);
-            if ((me->button() == Qt::MiddleButton || me->button() == Qt::RightButton) && m_isPanningPreview) {
-                m_isPanningPreview = false;
-                l_composite->unsetCursor();
                 return true;
             }
         }
@@ -1471,7 +1353,7 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
         const QString key = m_layerPreviewKeys.value(label);
         if (m_previewLayers.contains(key)) {
             // 缩放和平移始终作用于当前可见阶段，不读取可能仍是旧代次的生产层。
-            return handleLayerPreviewEvent(label, event, m_previewLayers.value(key), m_layerPreviewStates[label]);
+            return handlePreviewEvent(label, event, m_previewLayers.value(key), m_layerPreviewStates[label]);
         }
     }
     return QMainWindow::eventFilter(obj, event);
@@ -1601,9 +1483,7 @@ bool MainWindow::loadImageFromPath(const QString& filePath, bool alreadyInTemp) 
     m_cachedRenderOrigin = QImage();
     m_cachedRenderOriginSourceKey = 0;
     m_tempImagePath = sourcePath;
-    m_previewZoom = 1.0;
-    m_previewPan = QPointF(0, 0);
-    m_isPanningPreview = false;
+    m_compositePreviewState = PreviewState();
     btn_export->setEnabled(true);
     if (action_exportLayers) action_exportLayers->setEnabled(true);
     m_tempImageMTimeMs = fileStampMs(QFileInfo(m_tempImagePath));
@@ -1746,18 +1626,6 @@ void MainWindow::syncArgsToJson() {
     file.commit();
 }
 
-bool MainWindow::loadArgsFromJson(const QString& argsPath) {
-    QFile file(argsPath);
-    if (!file.open(QIODevice::ReadOnly)) return false;
-    QJsonParseError error;
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &error);
-    QVector<Regions::Region> regions;
-    if (error.error != QJsonParseError::NoError || !document.isObject() ||
-        !validateProjectArgs(document.object(), m_origin.size(), regions)) return false;
-    applyProjectArgs(document.object(), regions);
-    return true;
-}
-
 void MainWindow::applyProjectArgs(const QJsonObject& root, const QVector<Regions::Region>& regions) {
     cancelRegionGesture();
     m_sliderBefore.reset(); m_historySlider.clear();
@@ -1873,15 +1741,9 @@ bool MainWindow::saveProjectToBlg(const QString& blgPath) {
     const QString zipTempPath = QDir(stageDir.path()).filePath("project.zip");
     if (QFile::exists(zipTempPath)) QFile::remove(zipTempPath);
 
-    const QString command = QString(
-        "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath @(%1, %2) -DestinationPath %3 -Force")
+    const QString command = QStringLiteral("Compress-Archive -LiteralPath @(%1, %2) -DestinationPath %3 -Force")
         .arg(psSingleQuoted(stageImagePath), psSingleQuoted(stageArgsPath), psSingleQuoted(zipTempPath));
-
-    QProcess proc;
-    proc.start("powershell", QStringList() << "-NoProfile" << "-Command" << command);
-    if (!proc.waitForFinished(60000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
-        return false;
-    }
+    if (!runArchiveCommand(command)) return false;
 
     QFile zip(zipTempPath);
     if (!zip.open(QIODevice::ReadOnly)) return false;
@@ -1905,15 +1767,9 @@ bool MainWindow::importProjectFromBlg(const QString& blgPath) {
     const QString extractRoot = QDir(unpackDir.path()).filePath("content");
     QDir().mkpath(extractRoot);
 
-    const QString command = QString(
-        "$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath %1 -DestinationPath %2 -Force")
+    const QString command = QStringLiteral("Expand-Archive -LiteralPath %1 -DestinationPath %2 -Force")
         .arg(psSingleQuoted(zipPath), psSingleQuoted(extractRoot));
-
-    QProcess proc;
-    proc.start("powershell", QStringList() << "-NoProfile" << "-Command" << command);
-    if (!proc.waitForFinished(60000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
-        return false;
-    }
+    if (!runArchiveCommand(command)) return false;
 
     QStringList extractedImages;
     QString extractedArgsPath;
@@ -1973,7 +1829,7 @@ bool MainWindow::importProjectFromBlg(const QString& blgPath) {
         QFile::remove(target); return false;
     }
     m_origin = loaded; m_cachedRenderOrigin = QImage(); m_cachedRenderOriginSourceKey = 0;
-    m_tempImagePath = target; m_previewZoom = 1; m_previewPan = QPointF(); m_isPlacing = false; m_isPanningPreview = false;
+    m_tempImagePath = target; m_compositePreviewState = PreviewState(); m_isPlacing = false;
     btn_export->setEnabled(true); if (action_exportLayers) action_exportLayers->setEnabled(true);
     applyProjectArgs(applied, regions);
     cleanupTempImages(target);
@@ -2046,17 +1902,9 @@ void MainWindow::exportLayers() {
     }
 }
 
-float MainWindow::distanceToSegment(QPoint p, QPoint v, QPoint w) {
-    float l2 = std::pow(v.x()-w.x(), 2) + std::pow(v.y()-w.y(), 2);
-    if (l2 == 0.0) return std::sqrt(std::pow(p.x()-v.x(), 2) + std::pow(p.y()-v.y(), 2));
-    float t = std::max(0.0f, std::min(1.0f, (float)((p.x()-v.x())*(w.x()-v.x()) + (p.y()-v.y())*(w.y()-v.y())) / l2));
-    QPoint proj(v.x() + t*(w.x()-v.x()), v.y() + t*(w.y()-v.y()));
-    return std::sqrt(std::pow(p.x()-proj.x(), 2) + std::pow(p.y()-proj.y(), 2));
-}
 void MainWindow::resizeEvent(QResizeEvent *event) {
     QMainWindow::resizeEvent(event);
     if (!m_previewComposite.isNull()) {
-        clampPreviewPan();
         updateCompositePreview(m_previewComposite);
     } else if (!processedOrigin.isNull()) {
         updateProcess();
@@ -2064,25 +1912,25 @@ void MainWindow::resizeEvent(QResizeEvent *event) {
 
     // 窗口尺寸变化只重绘当前可见阶段，不触发新的图像处理。
     if (l_copper && m_previewLayers.contains("Top_Copper")) {
-        updateLayerPreview(
+        updatePreview(
             l_copper,
             m_previewLayers["Top_Copper"],
             m_layerPreviewStates[l_copper]);
     }
     if (l_mask && m_previewLayers.contains("Top_Mask")) {
-        updateLayerPreview(
+        updatePreview(
             l_mask,
             m_previewLayers["Top_Mask"],
             m_layerPreviewStates[l_mask]);
     }
     if (l_silk && m_previewLayers.contains("Top_Silk")) {
-        updateLayerPreview(
+        updatePreview(
             l_silk,
             m_previewLayers["Top_Silk"],
             m_layerPreviewStates[l_silk]);
     }
     if (l_bottom && m_previewLayers.contains("Bottom_Mask")) {
-        updateLayerPreview(
+        updatePreview(
             l_bottom,
             m_previewLayers["Bottom_Mask"],
             m_layerPreviewStates[l_bottom]);

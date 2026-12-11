@@ -282,7 +282,7 @@ void MainWindow::undoRegionChange(bool redo) {
     setGlobalRegionParameters(globals); refreshRegionUI(); updateProcess();
 }
 void MainWindow::setRegionEditing(bool enabled) {
-    cancelRegionGesture(); m_regionEditing = enabled; m_isPlacing = false; m_isPanningPreview = false;
+    cancelRegionGesture(); m_regionEditing = enabled; m_isPlacing = false; m_compositePreviewState.isPanning = false;
     m_regionTool = Tool::Select; toggleContent(m_regionContent, enabled); refreshRegionUI(); refreshRegionPreviews();
 }
 void MainWindow::setRegionTool(Tool tool) { cancelRegionGesture(); m_regionTool = tool; refreshRegionUI(); refreshRegionPreviews(); }
@@ -327,7 +327,7 @@ void MainWindow::startRegionSelection(const QPoint& point, Operation operation, 
 }
 bool MainWindow::regionPoint(QLabel* label, const QPointF& pos, QPointF& result, bool outside) const {
     if (m_origin.isNull() || !label || label->size().isEmpty()) return false;
-    double zoom = m_previewZoom; QPointF pan = m_previewPan;
+    double zoom = m_compositePreviewState.zoom; QPointF pan = m_compositePreviewState.pan;
     if (label != l_composite) { const PreviewState state = m_layerPreviewStates.value(label); zoom = state.zoom; pan = state.pan; }
     const double scale = qMin(double(label->width()) / m_origin.width(), double(label->height()) / m_origin.height()) * zoom;
     const QSizeF extent(m_origin.width() * scale, m_origin.height() * scale);
@@ -385,7 +385,7 @@ bool MainWindow::handleRegionEvent(QLabel* label, QEvent* event) {
             const QPoint delta = mouse->pos() - m_regionPressPos;
             if (m_regionSelectDragged || delta.manhattanLength() >= QApplication::startDragDistance()) {
                 m_regionSelectDragged = true; m_regionPressPos = mouse->pos();
-                if (label == l_composite) m_previewPan += delta; else m_layerPreviewStates[label].pan += delta;
+                if (label == l_composite) m_compositePreviewState.pan += delta; else m_layerPreviewStates[label].pan += delta;
                 label->setCursor(Qt::ClosedHandCursor); refreshRegionPreviews();
             }
             return true;
@@ -427,7 +427,7 @@ void MainWindow::refreshRegionPreviews() {
     if (!m_regionUIReady || m_origin.isNull()) return;
     if (l_composite->isVisible()) updateCompositePreview(m_previewComposite);
     for (auto it = m_layerPreviewKeys.begin(); it != m_layerPreviewKeys.end(); ++it)
-        if (it.key()->isVisible()) updateLayerPreview(it.key(), m_previewLayers.value(it.value()), m_layerPreviewStates[it.key()]);
+        if (it.key()->isVisible()) updatePreview(it.key(), m_previewLayers.value(it.value()), m_layerPreviewStates[it.key()]);
 }
 void MainWindow::paintRegionOverlay(QPainter& painter, const QRectF& target) {
     if (!m_regionUIReady || m_origin.isNull() || target.isEmpty()) return;

@@ -101,19 +101,16 @@ private:
     // 内容容器展开/收起动画（maximumHeight/Width 动画，180ms InOutCubic；horizontal=true 时横向）
     void toggleContent(QWidget *content, bool expand, bool horizontal = false);
     QSlider* createSlider(QString title, int min, int max, int def, class QVBoxLayout* layout);
-    float distanceToSegment(QPoint p, QPoint v, QPoint w);
     void updateCompositePreview(const QImage& img);
-    void updateLayerPreview(QLabel* label, const QImage& img, PreviewState& state);
+    void updatePreview(QLabel* label, const QImage& img, PreviewState& state);
     bool mapLabelToImage(const QPoint& labelPos, QPoint& imgPos) const;
-    void clampPreviewPan();
     void clampPreviewPan(QLabel* label, const QImage& img, PreviewState& state);
-    bool handleLayerPreviewEvent(QLabel* label, QEvent* event, const QImage& img, PreviewState& state);
+    bool handlePreviewEvent(QLabel* label, QEvent* event, const QImage& img, PreviewState& state);
     void initTempWorkspace();
     void cleanupTempImages(const QString& keepImagePath = QString());
     bool loadImageFromPath(const QString& filePath, bool alreadyInTemp = false);
     QString resolveCurrentTempImagePath() const;
     void syncArgsToJson();
-    bool loadArgsFromJson(const QString& argsPath);
     bool saveProjectToBlg(const QString& blgPath);
     bool importProjectFromBlg(const QString& blgPath);
     void checkTempImageUpdated();
@@ -137,10 +134,7 @@ private:
 
     QPoint m_pendingStart;
     bool m_isPlacing = false;
-    bool m_isPanningPreview = false;
-    QPoint m_lastPanPos;
-    QPointF m_previewPan;
-    double m_previewZoom = 1.0;
+    PreviewState m_compositePreviewState;
 
     QMap<QLabel*, QString> m_layerPreviewKeys;
     QMap<QLabel*, PreviewState> m_layerPreviewStates;

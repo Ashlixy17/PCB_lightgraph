@@ -1,4 +1,5 @@
 #include "imageprocessor.h"
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <QPainter>
@@ -21,6 +22,20 @@ static int colorSimilarityPercent(const QColor& a, const QColor& b) {
     const double maxDist = std::sqrt(3.0 * 255.0 * 255.0);
     const double similarity = (1.0 - dist / maxDist) * 100.0;
     return qBound(0, static_cast<int>(std::round(similarity)), 100);
+}
+
+bool sameClassificationParameters(const QMap<quint32, Regions::Parameters>& a,
+                                  const QMap<quint32, Regions::Parameters>& b) {
+    if (a.size() != b.size()) return false;
+    auto other = b.constBegin();
+    for (auto it = a.constBegin(); it != a.constEnd(); ++it, ++other) {
+        const auto& values = it.value().values;
+        if (it.key() != other.key() ||
+            !std::equal(values.begin(), values.begin() + Regions::EdgeMin, other.value().values.begin())) {
+            return false;
+        }
+    }
+    return true;
 }
 }
 
@@ -253,7 +268,7 @@ void ImageProcessor::buildBaseLayers(
         QRgb *lineComp = (QRgb *)outCompositeBase.scanLine(y);
         const QRgb *lineSrc = (const QRgb *)srcImage.constScanLine(y);
 
-        quint32 previousOwner = std::numeric_limits<quint32>::max();
+        quint64 previousOwner = std::numeric_limits<quint64>::max();
         const Regions::Parameters* local = nullptr;
         for (int x = 0; x < w; ++x) {
             if (regions) {
@@ -435,7 +450,10 @@ void ImageProcessor::processImage(
     }
 
     const quint64 regionRevision = regions ? regions->revision : 0;
-    if (m_cachedRegionRevision != regionRevision || !isBaseCacheValid(srcImage, goldThresh, silkThresh, transThresh, copperUnderMaskThresh, maskColorName, finishType, isWhiteMask,
+    const bool sameRegionParameters = regions
+        ? sameClassificationParameters(regions->parameters, m_cachedRegionParameters)
+        : m_cachedRegionParameters.isEmpty();
+    if (m_cachedRegionRevision != regionRevision || !sameRegionParameters || !isBaseCacheValid(srcImage, goldThresh, silkThresh, transThresh, copperUnderMaskThresh, maskColorName, finishType, isWhiteMask,
                           enableBareSubstrate, bareSubstrateUseGrayBinding, bareSubstrateGrayMinPct, bareSubstrateGrayMaxPct, bareSubstrateColorSimilarityPct)) {
         buildBaseLayers(
             srcImage,
@@ -459,6 +477,7 @@ void ImageProcessor::processImage(
             regions);
 
         m_cachedRegionRevision = regionRevision;
+        m_cachedRegionParameters = regions ? regions->parameters : QMap<quint32, Regions::Parameters>();
         storeBaseCache(
             srcImage,
             goldThresh,

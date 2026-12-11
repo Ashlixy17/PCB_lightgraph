@@ -16,13 +16,15 @@ QImage LayerGenerator::getInvertedImage(const QImage& img) {
 }
 
 void LayerGenerator::applyEDACalibrationPatch(QImage& img) {
-    int w = img.width();
-    int h = img.height();
+    if (img.isNull()) return;
+
+    const int w = img.width();
+    const int h = img.height();
 
     // 左上角锚点
     img.setPixel(0, 0, 1);
-    img.setPixel(0, 1, 0);
-    img.setPixel(1, 0, 0);
+    if (h > 1) img.setPixel(0, 1, 0);
+    if (w > 1) img.setPixel(1, 0, 0);
 
     // 右下角锚点
     if (w > 1 && h > 1) {

@@ -3,14 +3,21 @@
 #include "gaussian_blur.h"
 #include "dp_simplify.h"
 #include <cmath>
-#include <QDebug>
-#include <QVector>
+#include <QHash>
 #include <algorithm>
-#include <numeric>
-#include <QImage>
 #include <QPainter>
 #include <QPen>
 #include <QPoint>
+#include <QRect>
+
+namespace {
+QPair<int, int> cannyThresholds(int minimum, int maximum) {
+    int low = qBound(0, minimum, 4096);
+    int high = qBound(0, maximum, 4096);
+    if (low > high) std::swap(low, high);
+    return qMakePair(low, high);
+}
+}
 
 EdgeSharpener::EdgeSharpener() {}
 EdgeSharpener::~EdgeSharpener() {}
@@ -50,7 +57,7 @@ QImage EdgeSharpener::acquireWorkingImage(
 
 void EdgeSharpener::buildCacheIfNeeded(const QImage& srcImage) {
     if (srcImage.isNull()) return;
-    quint64 key = srcImage.cacheKey();
+    const qint64 key = srcImage.cacheKey();
     if (m_cachedImageKey == key && m_cachedW == srcImage.width() && m_cachedH == srcImage.height()) return;
     m_cachedImageKey = key;
     m_cachedW = srcImage.width();
@@ -62,6 +69,7 @@ void EdgeSharpener::buildCacheIfNeeded(const QImage& srcImage) {
     m_sobelMagnitude.clear();
     m_sobelDirection.clear();
     m_cannyNms.clear();
+    m_cannyMasks.clear();
     m_cannyCacheReady = false;
     for (int y=0;y<h;++y) for (int x=0;x<w;++x) m_gray[y*w + x] = qGray(srcImage.pixel(x,y));
     for (int y=1;y<h-1;++y) for (int x=1;x<w-1;++x) {
@@ -169,20 +177,6 @@ int EdgeSharpener::averageGrayInBox(int x0, int y0, int x1, int y1) const {
     return static_cast<int>(sum / cnt);
 }
 
-int EdgeSharpener::calculateEdgeStrength(const QImage& img, int x, int y) {
-    int w = img.width();
-    int h = img.height();
-    if (x <= 0 || x >= w - 1 || y <= 0 || y >= h - 1) return 0;
-    int center = qGray(img.pixel(x, y));
-    int edgeVal = std::abs(
-        4 * center - qGray(img.pixel(x - 1, y))
-                   - qGray(img.pixel(x + 1, y))
-                   - qGray(img.pixel(x, y - 1))
-                   - qGray(img.pixel(x, y + 1))
-    );
-    return edgeVal;
-}
-
 QImage EdgeSharpener::buildLaplacianMask(int edgeThreshMin, int edgeThreshMax) const {
     const int w = m_cachedW;
     const int h = m_cachedH;
@@ -199,16 +193,23 @@ QImage EdgeSharpener::buildLaplacianMask(int edgeThreshMin, int edgeThreshMax) c
 }
 
 QImage EdgeSharpener::buildCannyMask(int edgeThreshMin, int edgeThreshMax) {
+    const auto thresholds = cannyThresholds(edgeThreshMin, edgeThreshMax);
+    for (int i = 0; i < m_cannyMasks.size(); ++i) {
+        if (m_cannyMasks.at(i).thresholds == thresholds) {
+            if (i != 0) m_cannyMasks.move(i, 0);
+            return m_cannyMasks.constFirst().image;
+        }
+    }
     buildCannyCacheIfNeeded();
     const int w = m_cachedW;
     const int h = m_cachedH;
-
-    int low = qBound(0, edgeThreshMin, 4096);
-    int high = qBound(0, edgeThreshMax, 4096);
-    if (low > high) std::swap(low, high);
+    const int low = thresholds.first;
+    const int high = thresholds.second;
 
     QImage edgeMask(w, h, QImage::Format_Grayscale8);
+    if (edgeMask.isNull()) return edgeMask;
     edgeMask.fill(0);
+    if (w <= 2 || h <= 2) return edgeMask;
     QVector<char> visited(w * h, 0);
     QVector<QPoint> stack;
 
@@ -240,6 +241,14 @@ QImage EdgeSharpener::buildCannyMask(int edgeThreshMin, int edgeThreshMax) {
                 }
             }
         }
+    }
+    // 所有掩码尺寸相同，限制缓存张数和总字节数。
+    constexpr qint64 maxMaskBytes = 32 * 1024 * 1024;
+    const qint64 maskBytes = qint64(edgeMask.bytesPerLine()) * h;
+    const int capacity = int(qMin<qint64>(4, maxMaskBytes / maskBytes));
+    if (capacity > 0) {
+        if (m_cannyMasks.size() == capacity) m_cannyMasks.removeLast();
+        m_cannyMasks.prepend(CannyMask{thresholds, edgeMask});
     }
     return edgeMask;
 }
@@ -349,4 +358,79 @@ QImage EdgeSharpener::buildEdgeMaskForImage(const QImage& srcImage, OperationMod
     buildCacheIfNeeded(working);
     if (mode == OperationMode::StrokeCanny) return buildCannyMask(edgeThreshMin, edgeThreshMax);
     return buildLaplacianMask(edgeThreshMin, edgeThreshMax);
+}
+
+QImage EdgeSharpener::buildRegionalEdgeMask(
+    const QImage& srcImage, OperationMode mode, const QVector<quint32>& owners,
+    const QMap<quint32, QPair<int, int>>& thresholds,
+    bool enablePreFilter, int gaussianKernelSize, double gaussianSigma) {
+    const int w = srcImage.width();
+    const int h = srcImage.height();
+    if (srcImage.isNull() || owners.size() != qint64(w) * h) return QImage();
+
+    QImage result(w, h, QImage::Format_Grayscale8);
+    if (result.isNull()) return result;
+    result.fill(0);
+    if (w <= 2 || h <= 2 || thresholds.isEmpty()) return result;
+
+    const QImage working = acquireWorkingImage(srcImage, enablePreFilter, gaussianKernelSize, gaussianSigma);
+    buildCacheIfNeeded(working);
+    const quint32* pixels = owners.constData();
+    if (mode != OperationMode::StrokeCanny) {
+        quint32 owner = pixels[0];
+        QPair<int, int> range = thresholds.value(owner);
+        const int* strengths = m_edgeStrength.constData();
+        for (int y = 1; y < h - 1; ++y) {
+            uchar* line = result.scanLine(y);
+            const int row = y * w;
+            for (int x = 1; x < w - 1; ++x) {
+                if (pixels[row + x] != owner) {
+                    owner = pixels[row + x];
+                    range = thresholds.value(owner);
+                }
+                const int strength = strengths[row + x];
+                if (strength > range.first && strength < range.second) line[x] = 255;
+            }
+        }
+        return result;
+    }
+
+    QHash<quint32, QRect> ownerBounds;
+    for (int y = 1; y < h - 1; ++y) {
+        const quint32* row = pixels + y * w;
+        for (int x = 1; x < w - 1;) {
+            const quint32 owner = row[x];
+            const int start = x++;
+            while (x < w - 1 && row[x] == owner) ++x;
+            QRect& bounds = ownerBounds[owner];
+            bounds = bounds.united(QRect(start, y, x - start, 1));
+        }
+    }
+    QHash<quint32, QPair<int, int>> ownerGroups;
+    QMap<QPair<int, int>, QRect> groups;
+    for (auto owner = ownerBounds.constBegin(); owner != ownerBounds.constEnd(); ++owner) {
+        const auto range = thresholds.constFind(owner.key());
+        if (range == thresholds.constEnd()) continue;
+        const auto key = cannyThresholds(range->first, range->second);
+        ownerGroups.insert(owner.key(), key);
+        QRect& bounds = groups[key];
+        bounds = bounds.united(owner.value());
+    }
+
+    const auto noGroup = qMakePair(-1, -1);
+    for (auto group = groups.constBegin(); group != groups.constEnd(); ++group) {
+        // 连通传播依然覆盖整张图，只有输出写入按区域裁剪。
+        const QImage edgeMask = buildCannyMask(group.key().first, group.key().second);
+        if (edgeMask.isNull()) return QImage();
+        const QRect bounds = group.value();
+        for (int y = bounds.top(); y <= bounds.bottom(); ++y) {
+            const quint32* row = pixels + y * w;
+            const uchar* edges = edgeMask.constScanLine(y);
+            uchar* line = result.scanLine(y);
+            for (int x = bounds.left(); x <= bounds.right(); ++x) {
+                if (edges[x] && ownerGroups.value(row[x], noGroup) == group.key()) line[x] = 255;
+            }
+        }
+    }
+    return result;
 }

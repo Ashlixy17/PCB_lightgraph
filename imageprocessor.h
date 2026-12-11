@@ -180,6 +180,7 @@ private:
     // 基础层缓存：只要源图和参数不变，就不重复计算像素分类
     qint64 m_cachedSourceKey = 0;
     quint64 m_cachedRegionRevision = 0;
+    QMap<quint32, Regions::Parameters> m_cachedRegionParameters;
     QColor m_cachedMaskColor, m_cachedMetalColor, m_cachedBareColor;
     int m_cachedGoldThresh = -1;
     int m_cachedSilkThresh = -1;
